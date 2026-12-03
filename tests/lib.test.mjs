@@ -339,3 +339,114 @@ test('computeBalanceView：无 balances 时给出"无数据"', () => {
     assert.equal(v.state, 'error');
     assert.equal(v.text, '无数据');
 });
+
+// ---------------------------------------------------------------------------
+// 缓存命中率：SSE 解析 / 计算 / 会话累计
+// ---------------------------------------------------------------------------
+
+/** 拼一段像 DeepSeek 一样的 SSE：usage 只出现在 [DONE] 前的最后一帧 */
+const sse = (...blocks) => blocks.join('\n\n') + '\n\n';
+
+const USAGE_TAIL = 'data: ' + JSON.stringify({
+    id: 'chatcmpl-1',
+    choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+    usage: {
+        prompt_tokens: 960,
+        completion_tokens: 24,
+        total_tokens: 984,
+        prompt_cache_hit_tokens: 768,
+        prompt_cache_miss_tokens: 192,
+    },
+});
+
+test('isUsageRequest：只认聊天补全端点（字符串 / 带查询串 / 绝对 URL / Request 形态）', () => {
+    assert.equal(lib.USAGE_PATH, '/api/backends/chat-completions/generate');
+    for (const input of [
+        lib.USAGE_PATH,
+        lib.USAGE_PATH + '?foo=1',
+        'https://127.0.0.1:8000' + lib.USAGE_PATH,
+        { url: lib.USAGE_PATH },
+    ]) {
+        assert.equal(lib.isUsageRequest(input), true, `应认作聊天补全：${JSON.stringify(input)}`);
+    }
+    for (const input of ['/api/secrets/find', 'https://api.deepseek.com/user/balance', '/api/backends/chat-completions/status', '', null, undefined, 42, {}]) {
+        assert.equal(lib.isUsageRequest(input), false, `不该认作聊天补全：${JSON.stringify(input)}`);
+    }
+});
+
+test('extractUsageFromSse：取 [DONE] 前最后一帧的 usage（并算出 80% 命中）', () => {
+    const text = sse(
+        'data: {"choices":[{"delta":{"content":"你"}}]}',
+        'data: {"choices":[{"delta":{"content":"好"}}]}',
+        USAGE_TAIL,
+        'data: [DONE]',
+    );
+    const usage = lib.extractUsageFromSse(text);
+    assert.ok(usage, '应取到 usage');
+    assert.equal(usage.prompt_cache_hit_tokens, 768);
+    assert.deepEqual(lib.computeCacheHit(usage), { hit: 768, miss: 192, total: 960, rate: 768 / 960 });
+    assert.equal(lib.formatCacheRate(lib.computeCacheHit(usage).rate), '80%');
+});
+
+test('extractUsageFromSse：没有 usage / 心跳 / 空文本一律 null（不造 0）', () => {
+    const noUsage = sse(
+        'data: {"choices":[{"delta":{"content":"hi"}}]}',
+        'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":null}',
+        'data: [DONE]',
+    );
+    assert.equal(lib.extractUsageFromSse(noUsage), null, 'usage:null 不算数据');
+    assert.equal(lib.extractUsageFromSse(': keep-alive'), null);
+    assert.equal(lib.extractUsageFromSse('data: {半行'), null, '半行不抛错');
+    assert.equal(lib.extractUsageFromSse(''), null);
+    assert.equal(lib.extractUsageFromSse(null), null);
+    assert.equal(lib.computeCacheHit(null), null);
+    // 关键：没有数据 ≠ 0%。视图层据此显示「—」
+    assert.equal(lib.formatCacheRate(lib.computeCacheHit({})?.rate ?? null), '—');
+});
+
+test('extractUsageFromSse：非流式（整段就是一个 JSON 对象）也能读', () => {
+    const text = JSON.stringify({
+        choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 100, completion_tokens: 5, prompt_cache_hit_tokens: 60, prompt_cache_miss_tokens: 40 },
+    });
+    assert.deepEqual(lib.computeCacheHit(lib.extractUsageFromSse(text)), { hit: 60, miss: 40, total: 100, rate: 0.6 });
+});
+
+test('extractUsageFromSse：[DONE] 出现在前面也要继续往后扫', () => {
+    // 极端情形：前面的块已经出现过 [DONE]（重连/拼接的流），usage 还在后面
+    const text = sse(
+        'data: [DONE]',
+        'data: {"choices":[],"usage":{"prompt_cache_hit_tokens":5,"prompt_cache_miss_tokens":5}}',
+    );
+    assert.deepEqual(lib.computeCacheHit(lib.extractUsageFromSse(text)), { hit: 5, miss: 5, total: 10, rate: 0.5 });
+});
+
+test('computeCacheHit / 会话累计：缺字段给 null，0 命中是真实数据', () => {
+    // 只有 prompt_tokens 没有 cache 字段 → 无法判断，不能当成"全未命中"
+    assert.equal(lib.computeCacheHit({ prompt_tokens: 100 }), null);
+    assert.equal(lib.computeCacheHit({ prompt_cache_hit_tokens: null, prompt_cache_miss_tokens: 100 }), null);
+    assert.equal(lib.computeCacheHit({ prompt_cache_hit_tokens: -1, prompt_cache_miss_tokens: 100 }), null);
+
+    // 0 命中率是真实数据，显示 0%，与「—」分开
+    assert.deepEqual(lib.computeCacheHit({ prompt_cache_hit_tokens: 0, prompt_cache_miss_tokens: 100 }), { hit: 0, miss: 100, total: 100, rate: 0 });
+    assert.equal(lib.formatCacheRate(0), '0%');
+    assert.equal(lib.formatCacheRate(0.804), '80%');
+    assert.equal(lib.formatCacheRate(0.044), '4.4%');
+    assert.equal(lib.formatCacheRate(null), '—');
+    assert.equal(lib.formatCacheRate(NaN), '—');
+
+    // 字段缺失时的回退：cached_tokens / prompt_tokens − hit
+    assert.deepEqual(lib.computeCacheHit({ prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 60 }, prompt_cache_miss_tokens: 40 }), { hit: 60, miss: 40, total: 100, rate: 0.6 });
+    assert.deepEqual(lib.computeCacheHit({ prompt_tokens: 100, prompt_cache_hit_tokens: 60 }), { hit: 60, miss: 40, total: 100, rate: 0.6 });
+
+    // 会话累计是纯函数：不改入参，轮数只数有数据的那几轮
+    const empty = { hit: 0, miss: 0, rounds: 0 };
+    const one = lib.addCacheToSession(empty, { hit: 768, miss: 192 });
+    assert.deepEqual(one, { hit: 768, miss: 192, rounds: 1 });
+    assert.deepEqual(empty, { hit: 0, miss: 0, rounds: 0 }, '入参不能被改');
+    const two = lib.addCacheToSession(one, { hit: 32, miss: 0 });
+    assert.deepEqual(two, { hit: 800, miss: 192, rounds: 2 });
+    assert.equal(lib.cacheSessionRate(two), 800 / 992);
+    assert.equal(lib.cacheSessionRate(empty), null, '还没数据时是 null，不是 0');
+    assert.deepEqual(lib.addCacheToSession(null, null), { hit: 0, miss: 0, rounds: 0 });
+});

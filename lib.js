@@ -51,6 +51,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
     lowThreshold: 10,
     refreshOnGeneration: true,
     showRefreshButton: true,
+    /** 余额条上是否附带缓存命中率（默认关：那一行要留给余额本身，别挤） */
+    showCacheChip: false,
 });
 
 /** 这些错误属于"还没配好密钥"，界面按待配置呈现而不是失败 */
@@ -195,6 +197,7 @@ export function parseSettings(raw) {
     if (typeof source.autoRefresh === 'boolean') out.autoRefresh = source.autoRefresh;
     if (typeof source.refreshOnGeneration === 'boolean') out.refreshOnGeneration = source.refreshOnGeneration;
     if (typeof source.showRefreshButton === 'boolean') out.showRefreshButton = source.showRefreshButton;
+    if (typeof source.showCacheChip === 'boolean') out.showCacheChip = source.showCacheChip;
 
     const interval = Number(source.intervalSec);
     out.intervalSec = Number.isFinite(interval)
@@ -438,4 +441,188 @@ export function computeBalanceView(input = {}) {
         currency: head.currency,
         total: head.total,
     };
+}
+
+// ---------------------------------------------------------------------------
+// 缓存命中率（读回复里的 usage，不碰请求）
+// ---------------------------------------------------------------------------
+// 原理：DeepSeek 的流式回复在 `data: [DONE]` 之前最后一个块里一定带 usage
+// （prompt_cache_hit_tokens / prompt_cache_miss_tokens；官方文档明确"无论
+// include_usage 与否，最后一个块都带整轮用量"）。酒馆服务端是
+// from.body.pipe(to) 原样转发，所以浏览器侧就能看到 —— 不需要服务端插件，
+// 也不需要往请求里加 stream_options（酒馆的 DeepSeek 分支是白名单重建请求体，
+// 加了也会被丢掉）。
+//
+// 这里只放"解析 + 计算"：哪一帧是 usage、怎么算百分比、缺数据怎么办。
+// 真正包 fetch 的接线在 index.js（纯函数层不碰网络/全局）。
+
+/** 酒馆统一的聊天补全端点（public/scripts/openai.js 里的 generate_url） */
+export const USAGE_PATH = '/api/backends/chat-completions/generate';
+
+/** 单次回复的 SSE 文本可能很长；usage 在最后一帧，只扫尾部这一段就够 */
+export const MAX_SSE_SCAN_CHARS = 2 * 1024 * 1024;
+
+/**
+ * 这个 fetch 请求是不是"聊天补全"（只有它的响应里才有 token 用量）
+ * @param {unknown} input fetch 的第一个参数：字符串 / URL / Request
+ * @returns {boolean}
+ */
+export function isUsageRequest(input) {
+    let url = '';
+    if (typeof input === 'string') {
+        url = input;
+    } else if (input && typeof input === 'object' && typeof input.url === 'string') {
+        url = input.url;
+    }
+    return url ? url.includes(USAGE_PATH) : false;
+}
+
+/**
+ * 从严解析一段 JSON：解析不出来就是 null（SSE 的心跳、半行都不会抛出去）。
+ * @param {string} text
+ * @returns {any|null}
+ */
+function tryParseJson(text) {
+    try {
+        return JSON.parse(text);
+    } catch (e) {
+        return null;
+    }
+}
+
+/**
+ * 取一个块里的 usage；usage 为 null（include_usage 模式下除最后一帧外都是 null）
+ * 或不是对象时返回 null，让调用方继续往后找。
+ * @param {any} block
+ * @returns {object|null}
+ */
+function pickUsage(block) {
+    const usage = block && typeof block === 'object' ? block.usage : null;
+    return (usage && typeof usage === 'object') ? usage : null;
+}
+
+/**
+ * 从 SSE 文本里取"最后一个非空 usage"。
+ *
+ * 兼容三种输入：
+ *   - 流式：逐行 `data: {...}`，跳过心跳 / 注释行 / `[DONE]`
+ *   - `[DONE]` 出现在前面也继续往后扫（不提前退出）
+ *   - 非流式：整段就是一个 JSON 对象（没有 data: 前缀）
+ *
+ * @param {unknown} text
+ * @returns {object|null} usage 原始对象；没有就 null（不造 0）
+ */
+export function extractUsageFromSse(text) {
+    if (typeof text !== 'string' || !text) return null;
+
+    // 超长只扫尾部：usage 一定在最后，前面的正文对这里没用（也省一次大字符串遍历）
+    const body = text.length > MAX_SSE_SCAN_CHARS ? text.slice(-MAX_SSE_SCAN_CHARS) : text;
+
+    const trimmed = body.trim();
+    if (trimmed.startsWith('{')) {
+        // 非流式响应（stream: false）：整个 body 就是 chat.completion 对象
+        const usage = pickUsage(tryParseJson(trimmed));
+        if (usage) return usage;
+    }
+
+    let found = null;
+    for (const line of body.split(/\r?\n/)) {
+        const row = line.trim();
+        if (!row.startsWith('data:')) continue;
+        const payload = row.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        const usage = pickUsage(tryParseJson(payload));
+        if (usage) found = usage;
+    }
+    return found;
+}
+
+/**
+ * 把非负整数（可能是字符串）转成数字；缺失/非法一律 null —— 关键点：
+ * `null` 不能被当成 0，否则"没有数据"会伪装成"命中率 0%"。
+ * @param {unknown} value
+ * @returns {number|null}
+ */
+function countOrNull(value) {
+    if (value === null || value === undefined || value === '') return null;
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
+}
+
+/**
+ * usage → { hit, miss, total, rate }。
+ *
+ * 字段来源（按优先级）：
+ *   hit  : prompt_cache_hit_tokens → prompt_tokens_details.cached_tokens
+ *   miss : prompt_cache_miss_tokens → prompt_tokens − hit
+ *
+ * 两个数缺任何一个都返回 null：宁可显示「—」，也不把"不知道"画成 0%。
+ *
+ * @param {unknown} usage
+ * @returns {{hit: number, miss: number, total: number, rate: number|null}|null}
+ */
+export function computeCacheHit(usage) {
+    if (!usage || typeof usage !== 'object') return null;
+
+    const details = usage.prompt_tokens_details;
+    let hit = countOrNull(usage.prompt_cache_hit_tokens);
+    if (hit === null && details && typeof details === 'object') {
+        hit = countOrNull(details.cached_tokens);
+    }
+
+    let miss = countOrNull(usage.prompt_cache_miss_tokens);
+    if (miss === null) {
+        const prompt = countOrNull(usage.prompt_tokens);
+        if (prompt !== null && hit !== null && prompt >= hit) miss = prompt - hit;
+    }
+
+    if (hit === null || miss === null) return null;
+
+    const total = hit + miss;
+    return { hit, miss, total, rate: total > 0 ? hit / total : null };
+}
+
+/**
+ * 会话累计（纯函数：返回新对象，不改入参）
+ * @param {{hit?: number, miss?: number, rounds?: number}|null} session
+ * @param {{hit?: number, miss?: number}|null} round
+ * @returns {{hit: number, miss: number, rounds: number}}
+ */
+export function addCacheToSession(session, round) {
+    const base = (session && typeof session === 'object') ? session : {};
+    const prevHit = countOrNull(base.hit) ?? 0;
+    const prevMiss = countOrNull(base.miss) ?? 0;
+    const prevRounds = countOrNull(base.rounds) ?? 0;
+    if (!round || typeof round !== 'object') {
+        return { hit: prevHit, miss: prevMiss, rounds: prevRounds };
+    }
+    return {
+        hit: prevHit + (countOrNull(round.hit) ?? 0),
+        miss: prevMiss + (countOrNull(round.miss) ?? 0),
+        rounds: prevRounds + 1,
+    };
+}
+
+/**
+ * 会话累计命中率；累计为 0 时返回 null（还是"没有数据"）
+ * @param {{hit?: number, miss?: number}|null} session
+ * @returns {number|null}
+ */
+export function cacheSessionRate(session) {
+    if (!session || typeof session !== 'object') return null;
+    const hit = countOrNull(session.hit) ?? 0;
+    const total = hit + (countOrNull(session.miss) ?? 0);
+    return total > 0 ? hit / total : null;
+}
+
+/**
+ * 0..1 → 百分比文案。null/非法 → '—'；0 → '0%'（有数据），两者必须分得开。
+ * @param {number|null} rate
+ * @returns {string}
+ */
+export function formatCacheRate(rate) {
+    if (typeof rate !== 'number' || !Number.isFinite(rate)) return '—';
+    const pct = Math.max(0, Math.min(1, rate)) * 100;
+    // 个位数百分比保留一位小数，否则四舍五入取整（80.4% → 80%）
+    return (pct > 0 && pct < 10 ? pct.toFixed(1) : pct.toFixed(0)) + '%';
 }

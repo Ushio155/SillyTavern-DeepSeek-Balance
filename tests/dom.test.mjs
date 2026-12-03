@@ -20,6 +20,26 @@ const BALANCE_JSON = {
     balance_infos: [{ currency: 'CNY', total_balance: '12.22', granted_balance: '0.00', topped_up_balance: '12.22' }],
 };
 
+// 一次 DeepSeek 流式回复的尾巴：usage 只出现在 [DONE] 前的最后一帧
+// （官方文档：无论 include_usage 与否，最后一个块都带整轮用量）
+const USAGE = {
+    prompt_tokens: 960,
+    completion_tokens: 24,
+    total_tokens: 984,
+    prompt_cache_hit_tokens: 768,
+    prompt_cache_miss_tokens: 192,
+};
+const SSE_BODY = [
+    'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"你"}}]}',
+    '',
+    'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"好"}}]}',
+    '',
+    'data: ' + JSON.stringify({ id: 'c1', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: USAGE }),
+    '',
+    'data: [DONE]',
+    '',
+].join('\n');
+
 // 真实 index.html 的结构：#send_form 是 flex-wrap 容器，里面按 order 排
 // #file_form(0) → #qr--bar(1) → #nonQRFormItems(25)，余额行应该插成框内第一行。
 const HTML = `<!DOCTYPE html><html><body>
@@ -84,15 +104,26 @@ async function boot(opts = {}) {
                 events.get(name).push(handler);
             },
         },
-        eventTypes: { GENERATION_ENDED: 'generation_ended', SETTINGS_UPDATED: 'settings_updated', APP_READY: 'app_ready' },
+        eventTypes: { GENERATION_ENDED: 'generation_ended', SETTINGS_UPDATED: 'settings_updated', APP_READY: 'app_ready', CHAT_CHANGED: 'chat_changed' },
         getRequestHeaders: () => ({ 'X-CSRF-Token': 'csrf' }),
         callGenericPopup: async (content) => { calls.push({ type: 'popup', content }); },
         POPUP_TYPE: { TEXT: 1 },
     };
 
     const fetchCalls = [];
-    window.fetch = async (url, init) => {
+    const rawFetch = async (url, init) => {
         fetchCalls.push({ url: String(url), init });
+        if (String(url).includes('/api/backends/chat-completions/generate')) {
+            // 酒馆自己的聊天补全请求：响应体是流，用带 clone() 的假流模拟
+            // （真实 index.js 会 clone 一份读 usage；不带 clone 的对象必须被跳过）
+            return {
+                ok: true,
+                status: 200,
+                clone: () => ({ text: async () => SSE_BODY }),
+                text: async () => SSE_BODY,
+                json: async () => ({}),
+            };
+        }
         if (String(url).includes('/api/secrets/find')) {
             return secretsStatus === 200
                 ? fakeResponse(200, { value: secretsValue })
@@ -100,6 +131,7 @@ async function boot(opts = {}) {
         }
         return fakeResponse(balanceStatus, balanceBody);
     };
+    window.fetch = rawFetch;
 
     globalThis.window = window;
     globalThis.document = window.document;
@@ -124,6 +156,7 @@ async function boot(opts = {}) {
         ctx,
         calls,
         fetchCalls,
+        rawFetch,
         balanceCalls: () => fetchCalls.filter(c => c.url.includes('api.deepseek.com')),
         fire: (name) => (events.get(name) || []).forEach(h => h()),
         shutdown: () => mod.onDisable(),
@@ -430,6 +463,87 @@ test('接口报错时呈现失败态，且错误文本被清洗（含标签也�
         const status = h.id('ds_balance_status').textContent;
         assert.ok(status.includes('HTTP_500'));
         assert.ok(!status.includes('\u202E'), '双向覆盖字符要被清掉');
+    } finally {
+        h.shutdown();
+    }
+});
+
+// ---------------------------------------------------------------------------
+// 用例 4：缓存命中率（包一层 window.fetch，读回复最后一帧的 usage）
+// ---------------------------------------------------------------------------
+
+test('缓存命中率：包装 window.fetch 读最后一帧 usage，落到弹窗、面板与余额条开关', async () => {
+    const h = await boot({ secretsStatus: 403 });
+    try {
+        // 余额这条链还没通（未配置密钥）时，弹窗里的缓存那一块也要在：
+        // 余额与用量是两条独立的数据链，不该互相拖累
+        h.id('ds_balance_bar_chip').click();
+        await sleep(10);
+        const early = h.calls.filter(c => c.type === 'popup').pop();
+        assert.ok(early.content.textContent.includes('本轮缓存'), '余额待配置时弹窗也要有缓存行');
+        assert.ok(early.content.textContent.includes('会话累计命中率'));
+        assert.ok(early.content.textContent.includes('—'), '还没数据时显示 —（不是 0%）');
+
+        // 先让余额正常显示，弹窗里才有余额表格
+        h.id('ds_balance_key').value = SECRET;
+        h.id('ds_balance_key_save').click();
+        await sleep(30);
+
+        // 包装层已装上；余额条上默认不显示缓存
+        assert.notEqual(h.window.fetch, h.rawFetch, 'window.fetch 应被包装一层');
+        assert.equal(h.id('ds_balance_bar_cache').style.display, 'none', '默认不在余额条上显示');
+        assert.ok(h.id('ds_balance_cache_status').textContent.includes('尚未拿到用量'));
+
+        // 模拟酒馆自己发一次聊天补全请求（走被包装的 window.fetch）
+        const res = await h.window.fetch('/api/backends/chat-completions/generate', { method: 'POST', body: '{}' });
+        assert.equal(res.ok, true, '包装层必须原样返回响应，绝不能把流吃掉');
+        await sleep(30);
+
+        assert.ok(h.id('ds_balance_cache_status').textContent.includes('本轮'), '面板状态行应出现本轮命中');
+        assert.ok(h.id('ds_balance_cache_status').textContent.includes('80%'));
+
+        // 弹窗两行：本轮缓存 + 会话累计命中率
+        h.id('ds_balance_bar_chip').click();
+        await sleep(10);
+        const popup = h.calls.filter(c => c.type === 'popup').pop();
+        assert.ok(popup, '应打开详情弹窗');
+        const text = popup.content.textContent;
+        assert.ok(text.includes('本轮缓存'), '弹窗应有"本轮缓存"一行');
+        assert.ok(text.includes('命中 768 / 未命中 192（80%）'), `本轮数字不对：${text}`);
+        assert.ok(text.includes('会话累计命中率'));
+        assert.ok(text.includes('80%（1 轮）'), `会话累计不对：${text}`);
+        assert.equal(popup.content.querySelectorAll('script').length, 0);
+
+        // 打开「在余额条上显示缓存命中率」之后才出现在余额条上
+        h.id('ds_balance_cache_chip').checked = true;
+        h.id('ds_balance_save').click();
+        await sleep(10);
+        assert.equal(h.id('ds_balance_bar_cache').textContent, '缓存 80%');
+        assert.notEqual(h.id('ds_balance_bar_cache').style.display, 'none');
+    } finally {
+        h.shutdown();
+    }
+});
+
+test('缓存累计：换会话清零；停用后 window.fetch 被还原，不留下挂着的包装', async () => {
+    const h = await boot({ secretsStatus: 403 });
+    try {
+        h.id('ds_balance_key').value = SECRET;
+        h.id('ds_balance_key_save').click();
+        await sleep(30);
+
+        await h.window.fetch('/api/backends/chat-completions/generate', { method: 'POST' });
+        await sleep(30);
+        assert.ok(h.id('ds_balance_cache_status').textContent.includes('1 轮'));
+
+        // 换会话 = 新的一轮统计（只按当前会话累计，不留历史）
+        h.fire('chat_changed');
+        assert.ok(h.id('ds_balance_cache_status').textContent.includes('尚未拿到用量'), '换会话要清空累计');
+        assert.equal(h.id('ds_balance_bar_cache').textContent, '');
+
+        h.shutdown();
+        assert.equal(h.window.fetch, h.rawFetch, '停用后必须把 window.fetch 还回去');
+        assert.equal(h.document.getElementById('ds_balance_bar'), null);
     } finally {
         h.shutdown();
     }

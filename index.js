@@ -51,6 +51,12 @@ import {
     formatTime,
     headline,
     sanitizeMessage,
+    isUsageRequest,
+    extractUsageFromSse,
+    computeCacheHit,
+    addCacheToSession,
+    cacheSessionRate,
+    formatCacheRate,
 } from './lib.js';
 
 const BAR_ID = 'ds_balance_bar';
@@ -71,6 +77,14 @@ const state = {
     timer: null,
     genTimer: null,
     mounted: false,
+    /** 最近一轮的缓存命中（{hit, miss, total, rate}）或 null（没拿到用量） */
+    cacheRound: null,
+    /** 本会话累计（{hit, miss, rounds}），只存内存，切会话时清空 */
+    cacheSession: { hit: 0, miss: 0, rounds: 0 },
+    /** window.fetch 包装层：装上了没 / 原来的 / 我们这层（还原时对身份，避免盖掉别人的） */
+    tapInstalled: false,
+    tapOriginal: null,
+    tapWrapper: null,
 };
 
 // ---------------------------------------------------------------------------
@@ -236,6 +250,107 @@ function scheduleGenerationRefresh() {
 }
 
 // ---------------------------------------------------------------------------
+// 缓存命中率：包一层 window.fetch 读聊天补全的响应
+// ---------------------------------------------------------------------------
+// 为什么是"读响应"而不是"改请求"：
+//   酒馆的 DeepSeek 分支是白名单重建请求体（src/endpoints/backends/chat-completions.js
+//   的 sendDeepSeekRequest），往请求里塞 stream_options / include_usage 会被整条丢掉；
+//   而响应是 from.body.pipe(to) 原样转发的，最后一个 `data:` 帧里就带着整轮 usage。
+// 这一层只观察：不改请求、不加头、不发请求、不碰密钥，也不改动返回给酒馆的 Response。
+
+function installUsageTap() {
+    if (state.tapInstalled) return;
+    if (typeof window === 'undefined' || typeof window.fetch !== 'function') return;
+
+    const original = window.fetch;
+    // bind 到 window：原生 fetch 被摘下来当普通函数调用会 Illegal invocation
+    const callOriginal = original.bind(window);
+
+    const wrapper = async function (input, init) {
+        const res = await callOriginal(input, init);
+        // 只观察聊天补全；任何异常都吞掉 —— 绝不能影响对话本身
+        try {
+            if (res && typeof res.clone === 'function' && isUsageRequest(input)) {
+                res.clone().text().then(onUsageText).catch(() => {});
+            }
+        } catch (e) {
+            /* 读不到用量不是错误，静默 */
+        }
+        return res;
+    };
+
+    state.tapOriginal = original;
+    state.tapWrapper = wrapper;
+    state.tapInstalled = true;
+    window.fetch = wrapper;
+}
+
+function uninstallUsageTap() {
+    if (!state.tapInstalled) return;
+    // 只有"最外层还是我们"时才还原；期间被别人再包过一层就不去动他的
+    if (typeof window !== 'undefined' && window.fetch === state.tapWrapper) {
+        window.fetch = state.tapOriginal;
+    }
+    state.tapInstalled = false;
+    state.tapOriginal = null;
+    state.tapWrapper = null;
+}
+
+/**
+ * 一次回复的 SSE 文本到了：取最后一帧 usage → 更新本轮与会话累计
+ * @param {string} text
+ */
+function onUsageText(text) {
+    if (!state.active) return;          // 已停用：不碰界面，也不留数据
+    const round = computeCacheHit(extractUsageFromSse(text));
+    if (!round) return;                 // 没有数据 ≠ 0%：宁可继续显示「—」
+    state.cacheRound = round;
+    state.cacheSession = addCacheToSession(state.cacheSession, round);
+    renderCache();
+}
+
+function resetCache() {
+    state.cacheRound = null;
+    state.cacheSession = { hit: 0, miss: 0, rounds: 0 };
+    renderCache();
+}
+
+/** 本轮的完整描述（弹窗 / tooltip 共用） */
+function cacheRoundText(round) {
+    if (!round) return '—（本轮没有拿到用量）';
+    return `命中 ${round.hit} / 未命中 ${round.miss}（${formatCacheRate(round.rate)}）`;
+}
+
+/**
+ * 把缓存数据落到「余额条胶囊（可选）」与「设置面板状态行」上。
+ * 全程 textContent / classList，无 innerHTML。
+ */
+function renderCache() {
+    const round = state.cacheRound;
+    const session = state.cacheSession;
+
+    // 余额条：默认不显示（那一行留给余额），开关打开且有数据才出现
+    const chipEl = document.getElementById(`${BAR_ID}_cache`);
+    if (chipEl) {
+        const show = Boolean(getSettings().showCacheChip) && Boolean(round);
+        chipEl.textContent = show ? `缓存 ${formatCacheRate(round.rate)}` : '';
+        chipEl.style.display = show ? '' : 'none';
+        chipEl.title = round ? cacheRoundText(round) : '';
+    }
+
+    // 设置面板：不展开抽屉也能在标题下面看到一行
+    const statusEl = document.getElementById('ds_balance_cache_status');
+    if (statusEl) {
+        if (!round) {
+            statusEl.textContent = '缓存命中率：尚未拿到用量（生成一次后自动出现）';
+        } else {
+            const sessionRate = formatCacheRate(cacheSessionRate(session));
+            statusEl.textContent = `缓存命中率：本轮 ${cacheRoundText(round)} · 会话累计 ${sessionRate}（${session.rounds} 轮）`;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 界面：输入框里额外那一行（余额条，挂在 #send_form 内部）
 // ---------------------------------------------------------------------------
 
@@ -262,7 +377,12 @@ function buildBar() {
     amount.id = `${BAR_ID}_amount`;
     amount.textContent = '—';
 
-    chip.append(dot, label, amount);
+    const cache = document.createElement('span');
+    cache.className = 'ds-balance-cache';
+    cache.id = `${BAR_ID}_cache`;
+    cache.style.display = 'none';   // 默认不显示，见 renderCache()
+
+    chip.append(dot, label, amount, cache);
 
     const refreshBtn = document.createElement('div');
     refreshBtn.className = 'ds-balance-refresh';
@@ -332,6 +452,8 @@ function render(opts = {}) {
 
     const headerRefresh = document.getElementById(`${BAR_ID}_header_refresh`);
     if (headerRefresh) headerRefresh.style.display = settings.showRefreshButton ? '' : 'none';
+
+    renderCache();
 }
 
 /**
@@ -380,25 +502,63 @@ async function showDetailPopup() {
         rows.push(['低余额阈值', s.lowThreshold > 0 ? s.lowThreshold.toFixed(2) : '已关闭']);
         rows.push(['自动刷新', s.autoRefresh ? `每 ${s.intervalSec} 秒` : '已关闭']);
 
-        for (const [k, v] of rows) {
-            const row = document.createElement('div');
-            row.className = 'ds-balance-popup-row';
-            const kEl = document.createElement('span');
-            kEl.className = 'ds-balance-popup-key';
-            kEl.textContent = k;
-            const vEl = document.createElement('span');
-            vEl.className = 'ds-balance-popup-val';
-            vEl.textContent = v;
-            row.append(kEl, vEl);
-            table.append(row);
-        }
+        appendPopupRows(table, rows);
         wrap.append(table);
     }
+
+    // 缓存命中率与余额是两条独立的数据链：余额查不到 / 没配密钥时，这一块照样要能看到
+    appendCacheSection(wrap);
 
     try {
         await ctx.callGenericPopup(wrap, ctx.POPUP_TYPE.TEXT, '', { okButton: '关闭', wide: false, allowVerticalScrolling: true });
     } catch (e) {
         console.warn('[ds-balance] 弹窗失败', e?.message || e);
+    }
+}
+
+/**
+ * 给详情弹窗铺一组「键 / 值」行（纯 DOM + textContent）
+ * @param {HTMLElement} container
+ * @param {Array<[string, string]>} rows
+ */
+function appendPopupRows(container, rows) {
+    for (const [k, v] of rows) {
+        const row = document.createElement('div');
+        row.className = 'ds-balance-popup-row';
+        const kEl = document.createElement('span');
+        kEl.className = 'ds-balance-popup-key';
+        kEl.textContent = k;
+        const vEl = document.createElement('span');
+        vEl.className = 'ds-balance-popup-val';
+        vEl.textContent = v;
+        row.append(kEl, vEl);
+        container.append(row);
+    }
+}
+
+/**
+ * 详情弹窗里的「本轮缓存 / 会话累计命中率」一块。
+ * 没有数据时显示「—」并附一句解释 —— 不是 0%，也不该让用户以为是坏了。
+ * @param {HTMLElement} container
+ */
+function appendCacheSection(container) {
+    const round = state.cacheRound;
+    const session = state.cacheSession;
+
+    const table = document.createElement('div');
+    table.className = 'ds-balance-popup-table';
+    table.id = `${BAR_ID}_popup_cache`;
+    appendPopupRows(table, [
+        ['本轮缓存', round ? `命中 ${round.hit} / 未命中 ${round.miss}（${formatCacheRate(round.rate)}）` : '—'],
+        ['会话累计命中率', session.rounds > 0 ? `${formatCacheRate(cacheSessionRate(session))}（${session.rounds} 轮）` : '—'],
+    ]);
+    container.append(table);
+
+    if (!round) {
+        const note = document.createElement('p');
+        note.className = 'ds-balance-popup-note';
+        note.textContent = '缓存命中率读自 AI 回复最后一帧里的 usage（DeepSeek 的 prompt_cache_hit_tokens / prompt_cache_miss_tokens）。还没生成过、这一轮被中断、或换了不带 usage 的中转源时显示 —，那是“没有数据”，不是 0%。';
+        container.append(note);
     }
 }
 
@@ -457,6 +617,9 @@ const PANEL_TEMPLATE = `
             <div class="ds-balance-row">
                 <label class="checkbox_label" for="ds_balance_btn"><input id="ds_balance_btn" type="checkbox"><span>显示刷新按钮</span></label>
             </div>
+            <div class="ds-balance-row">
+                <label class="checkbox_label" for="ds_balance_cache_chip"><input id="ds_balance_cache_chip" type="checkbox"><span>在余额条上显示缓存命中率</span></label>
+            </div>
 
             <div class="ds-balance-row">
                 <div id="ds_balance_now" class="menu_button">立即查询</div>
@@ -464,6 +627,7 @@ const PANEL_TEMPLATE = `
                 <div id="ds_balance_details" class="menu_button">查看详情</div>
             </div>
             <div id="ds_balance_status" class="ds-balance-status"></div>
+            <div id="ds_balance_cache_status" class="ds-balance-status ds-balance-cache-status"></div>
           </div>
         </div>
     </div>
@@ -491,6 +655,7 @@ function buildSettingsPanel() {
     $('ds_balance_threshold').value = String(s.lowThreshold);
     $('ds_balance_gen').checked = s.refreshOnGeneration;
     $('ds_balance_btn').checked = s.showRefreshButton;
+    $('ds_balance_cache_chip').checked = s.showCacheChip;
     $('ds_balance_key_hint').textContent = s.apiKeyEnc ? '已保存密钥（不回显）' : '未保存密钥';
 
     // 标题栏里的刷新按钮：阻止冒泡，避免顺带把抽屉收起来
@@ -551,9 +716,11 @@ function buildSettingsPanel() {
         st.autoRefresh = $('ds_balance_auto').checked;
         st.refreshOnGeneration = $('ds_balance_gen').checked;
         st.showRefreshButton = $('ds_balance_btn').checked;
+        st.showCacheChip = $('ds_balance_cache_chip').checked;
         saveSettings();
         toast('设置已保存', 'success');
         render();
+        renderCache();
         renderPanelStatus();
         scheduleNext(true);
     });
@@ -562,6 +729,7 @@ function buildSettingsPanel() {
     $('ds_balance_details').addEventListener('click', () => showDetailPopup());
 
     renderPanelStatus();
+    renderCache();
 }
 
 function renderPanelStatus() {
@@ -645,6 +813,7 @@ function mount() {
 
 function mountWithRetry(attempt = 0) {
     state.active = true;
+    installUsageTap();
     buildSettingsPanel();
 
     if (mount()) {
@@ -667,6 +836,10 @@ function cleanup() {
     clearTimeout(state.genTimer);
     state.timer = null;
     state.genTimer = null;
+    // 停用后不该继续挂在 window.fetch 上（否则卸载了还在读别人的回复）
+    uninstallUsageTap();
+    state.cacheRound = null;
+    state.cacheSession = { hit: 0, miss: 0, rounds: 0 };
     document.getElementById(BAR_ID)?.remove();
     document.getElementById(PANEL_ID)?.remove();
     state.mounted = false;
@@ -683,6 +856,11 @@ jQuery(async () => {
 
     // 生成结束：余额刚变化，防抖后刷新（ST 独有的"实时"来源）
     eventSource.on(eventTypes.GENERATION_ENDED, scheduleGenerationRefresh);
+
+    // 换会话就算新的一轮统计：缓存命中率只按"当前会话"累计，不留历史
+    if (eventTypes?.CHAT_CHANGED) {
+        eventSource.on(eventTypes.CHAT_CHANGED, resetCache);
+    }
 
     // 标签页重新可见：数据过期才刷新，避免无谓请求
     document.addEventListener('visibilitychange', () => {

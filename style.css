@@ -117,6 +117,13 @@
     font-weight: 600;
 }
 
+/* 余额条上的缓存命中率（默认不显示：设置里打开「在余额条上显示缓存命中率」才有内容）
+   用等宽数字，避免百分比变化时整行抖动 */
+.ds-balance-cache {
+    font-variant-numeric: tabular-nums;
+    opacity: 0.7;
+}
+
 .ds-balance-refresh {
     display: inline-flex;
     align-items: center;
@@ -265,6 +272,16 @@
 .ds-balance-popup-error {
     color: var(--progErrorColor, #e5534b);
     margin: 0;
+}
+
+/* 弹窗底部的小字说明（缓存命中率为什么显示 —）
+   窄屏要能换行，不能把弹窗撑宽 */
+.ds-balance-popup-note {
+    margin: 0;
+    font-size: 0.82em;
+    line-height: 1.4;
+    opacity: 0.7;
+    white-space: normal;
 }
 
 .ds-balance-popup-table {
